@@ -1,549 +1,469 @@
 import csv
-import io
-import json
 import os
-import re
-import sqlite3
+from datetime import datetime, timezone
+from functools import wraps
+from io import BytesIO, StringIO
 
-try:
-    import psycopg
-    from psycopg.rows import dict_row
-except ImportError:
-    psycopg = None
-    dict_row = None
-import webbrowser
-from datetime import datetime, timedelta
-from threading import Timer
-from urllib.parse import quote
-
-from flask import Flask, Response, flash, redirect, render_template, request, url_for, session
-
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(APP_DIR, "customers.db")
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-IS_POSTGRES = DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://")
+import requests
+from flask import Flask, flash, jsonify, redirect, render_template, request, send_file, session, url_for
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import or_
+from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("APP_SECRET", "change-this-secret-before-deployment")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "123456")
+app.config['SECRET_KEY'] = os.getenv('APP_SECRET', 'change-me-in-production')
+db_url = os.getenv('DATABASE_URL', 'sqlite:///mgrill_crm.db')
+if db_url.startswith('postgres://'):
+    db_url = db_url.replace('postgres://', 'postgresql://', 1)
+app.config['SQLALCHEMY_DATABASE_URI'] = db_url
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+db = SQLAlchemy(app)
 
-STATUSES = ["New Lead", "Contacted", "Quotation Pending", "Quotation Sent", "Site Visit", "Follow-up", "Negotiation", "Order Confirmed", "Closed", "Lost"]
+BUSINESS_NAME = os.getenv('BUSINESS_NAME', 'M-Grill - Solution of Balcony')
+DEFAULT_ADMIN_USER = os.getenv('ADMIN_USER', 'm-grill')
+DEFAULT_ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'ChangeMe123!')
+OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
 
-
-class PgConnection:
-    def __init__(self, url):
-        if psycopg is None:
-            raise RuntimeError("psycopg is required for PostgreSQL")
-        self.con = psycopg.connect(url, row_factory=dict_row)
-
-    @staticmethod
-    def _sql(sql):
-        return sql.replace("?", "%s")
-
-    def execute(self, sql, params=()):
-        return self.con.execute(self._sql(sql), params)
-
-    def commit(self):
-        self.con.commit()
-
-    def close(self):
-        self.con.close()
-
-
-def db():
-    if IS_POSTGRES:
-        return PgConnection(DATABASE_URL)
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
+# WhatsApp Cloud API settings. Store these only as Render environment variables.
+WHATSAPP_TOKEN = os.getenv('WHATSAPP_TOKEN', '')
+WHATSAPP_PHONE_NUMBER_ID = os.getenv('WHATSAPP_PHONE_NUMBER_ID', '')
+WHATSAPP_API_VERSION = os.getenv('WHATSAPP_API_VERSION', 'v23.0')
+WHATSAPP_REMINDER_TEMPLATE = os.getenv('WHATSAPP_REMINDER_TEMPLATE', 'crm_call_reminder')
+WHATSAPP_TEMPLATE_LANGUAGE = os.getenv('WHATSAPP_TEMPLATE_LANGUAGE', 'en')
+REMINDER_RECIPIENTS = [
+    ''.join(ch for ch in n if ch.isdigit())
+    for n in os.getenv('REMINDER_RECIPIENTS', '919465702447,917508523367').split(',')
+    if n.strip()
+]
+CRON_SECRET = os.getenv('CRON_SECRET', '')
 
 
-def add_column_if_missing(con, table, column, definition):
-    if IS_POSTGRES:
-        con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
-        return
-    cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
-    if column not in cols:
-        con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(30), default='sales')
+    active = db.Column(db.Boolean, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
-def init_db():
-    con = db()
-    if IS_POSTGRES:
-        statements = [
-            """CREATE TABLE IF NOT EXISTS customers (
-                id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, phone TEXT, platform TEXT,
-                status TEXT DEFAULT 'New Lead', requirement TEXT, location TEXT, budget TEXT,
-                last_contact TEXT, next_followup TEXT, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT
-            )""",
-            """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)""",
-            """CREATE TABLE IF NOT EXISTS timeline (
-                id BIGSERIAL PRIMARY KEY, customer_id BIGINT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-                event_type TEXT NOT NULL, title TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL
-            )""",
-            "CREATE INDEX IF NOT EXISTS idx_customers_followup ON customers(next_followup)",
-            "CREATE INDEX IF NOT EXISTS idx_timeline_customer ON timeline(customer_id)"
-        ]
-        for stmt in statements:
-            con.execute(stmt)
-    else:
-        con.con.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS customers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT, platform TEXT,
-                status TEXT DEFAULT 'New Lead', requirement TEXT, location TEXT, budget TEXT,
-                last_contact TEXT, next_followup TEXT, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
-            CREATE TABLE IF NOT EXISTS timeline (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL, event_type TEXT NOT NULL,
-                title TEXT NOT NULL, details TEXT, created_at TEXT NOT NULL,
-                FOREIGN KEY(customer_id) REFERENCES customers(id)
-            );
-            """
-        )
-    for col, definition in [("location", "TEXT"), ("budget", "TEXT"), ("updated_at", "TEXT")]:
-        add_column_if_missing(con, "customers", col, definition)
-    defaults = {
-        "business_name": "Parvesh Kumar Invisible Grill",
-        "reminder_number_1": "9465702447",
-        "reminder_number_2": "7508523367",
-        "daily_summary_time": "09:00"
-    }
-    for key, value in defaults.items():
-        if IS_POSTGRES:
-            con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING", (key, value))
-        else:
-            con.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, value))
-    con.commit()
-    con.close()
+class Customer(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    phone = db.Column(db.String(20), unique=True, nullable=False)
+    location = db.Column(db.String(150), default='')
+    requirement = db.Column(db.Text, default='')
+    balcony_size = db.Column(db.String(80), default='')
+    budget = db.Column(db.String(80), default='')
+    source = db.Column(db.String(50), default='WhatsApp')
+    status = db.Column(db.String(50), default='New Lead')
+    next_followup = db.Column(db.DateTime, nullable=True)
+    assigned_to = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
-def get_settings():
-    con = db()
-    rows = con.execute("SELECT key,value FROM settings").fetchall()
-    con.close()
-    return {r["key"]: r["value"] for r in rows}
+class Timeline(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
+    entry_type = db.Column(db.String(30), default='note')
+    content = db.Column(db.Text, nullable=False)
+    created_by = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
-@app.before_request
-def require_login():
-    allowed = {"login", "health", "static"}
-    if request.endpoint not in allowed and not session.get("logged_in"):
-        return redirect(url_for("login", next=request.path))
+class FollowUp(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
+    due_at = db.Column(db.DateTime, nullable=False)
+    note = db.Column(db.Text, default='')
+    reminder_type = db.Column(db.String(30), default='Call Reminder')
+    reminder_before_minutes = db.Column(db.Integer, default=0)
+    status = db.Column(db.String(20), default='pending')
+    reminder_sent_at = db.Column(db.DateTime, nullable=True)
+    reminder_status = db.Column(db.String(30), default='not_sent')
+    reminder_error = db.Column(db.Text, default='')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    @property
+    def reminder_at(self):
+        from datetime import timedelta
+        return self.due_at - timedelta(minutes=self.reminder_before_minutes or 0)
 
 
-@app.route("/login", methods=["GET", "POST"])
+class Quotation(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey('customer.id'), nullable=False)
+    quotation_no = db.Column(db.String(40), unique=True, nullable=False)
+    amount = db.Column(db.Float, default=0)
+    gst_percent = db.Column(db.Float, default=18)
+    details = db.Column(db.Text, default='')
+    status = db.Column(db.String(30), default='Draft')
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not session.get('user_id'):
+            return redirect(url_for('login'))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+@app.context_processor
+def inject_globals():
+    user = db.session.get(User, session.get('user_id')) if session.get('user_id') else None
+    return {'business_name': BUSINESS_NAME, 'current_user': user}
+
+
+@app.route('/health')
+def health():
+    return {'status': 'ok'}
+
+
+@app.route('/login', methods=['GET', 'POST'])
 def login():
-    if request.method == "POST":
-        if request.form.get("password", "") == ADMIN_PASSWORD:
-            session["logged_in"] = True
-            return redirect(request.args.get("next") or url_for("index"))
-        flash("Password galat hai.")
-    return render_template("login.html")
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
+        user = User.query.filter_by(username=username, active=True).first()
+        if user and check_password_hash(user.password_hash, password):
+            session['user_id'] = user.id
+            return redirect(url_for('dashboard'))
+        flash('Invalid username or password', 'danger')
+    return render_template('login.html')
 
 
-@app.route("/logout")
+@app.route('/logout')
 def logout():
     session.clear()
-    return redirect(url_for("login"))
+    return redirect(url_for('login'))
 
 
-@app.route("/health")
-def health():
-    return {"status": "ok"}
+@app.route('/')
+@login_required
+def dashboard():
+    now = datetime.now()
+    customers = Customer.query.order_by(Customer.updated_at.desc()).limit(50).all()
+    due = FollowUp.query.filter(FollowUp.status == 'pending', FollowUp.due_at <= now).order_by(FollowUp.due_at.asc()).all()
+    upcoming = FollowUp.query.filter(FollowUp.status == 'pending', FollowUp.due_at > now).order_by(FollowUp.due_at.asc()).limit(20).all()
+    customer_map = {c.id: c for c in Customer.query.filter(Customer.id.in_({f.customer_id for f in due + upcoming})).all()} if due or upcoming else {}
+    counts = {
+        'customers': Customer.query.count(),
+        'new': Customer.query.filter_by(status='New Lead').count(),
+        'quotation': Customer.query.filter_by(status='Quotation Sent').count(),
+        'due': len(due),
+    }
+    return render_template('dashboard.html', customers=customers, due=due, upcoming=upcoming, customer_map=customer_map, counts=counts)
 
 
-def parse_followup(text):
-    low = text.lower()
-    today = datetime.now().date()
-    weekdays = {"monday": 0, "somvar": 0, "tuesday": 1, "mangalvar": 1, "wednesday": 2, "budhvar": 2,
-                "thursday": 3, "guruvar": 3, "friday": 4, "shukravar": 4, "saturday": 5, "shanivar": 5,
-                "sunday": 6, "ravivar": 6}
-    if "tomorrow" in low or "kal" in low:
-        return (today + timedelta(days=1)).isoformat()
-    m = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", low)
-    if m:
-        day, month = int(m.group(1)), int(m.group(2))
-        year = int(m.group(3)) if m.group(3) else today.year
-        if year < 100:
-            year += 2000
-        try:
-            return datetime(year, month, day).date().isoformat()
-        except ValueError:
-            pass
-    for name, wd in weekdays.items():
-        if name in low:
-            delta = (wd - today.weekday()) % 7
-            if delta == 0:
-                delta = 7
-            return (today + timedelta(days=delta)).isoformat()
-    return ""
+@app.route('/customers/new', methods=['GET', 'POST'])
+@login_required
+def customer_new():
+    users = User.query.filter_by(active=True).all()
+    if request.method == 'POST':
+        phone = ''.join(ch for ch in request.form.get('phone', '') if ch.isdigit())
+        if Customer.query.filter_by(phone=phone).first():
+            flash('Customer with this phone already exists', 'warning')
+            return redirect(url_for('customer_new'))
+        c = Customer(
+            name=request.form.get('name', '').strip() or 'Unknown',
+            phone=phone,
+            location=request.form.get('location', ''),
+            requirement=request.form.get('requirement', ''),
+            balcony_size=request.form.get('balcony_size', ''),
+            budget=request.form.get('budget', ''),
+            source=request.form.get('source', 'WhatsApp'),
+            status=request.form.get('status', 'New Lead'),
+            assigned_to=request.form.get('assigned_to') or None,
+        )
+        db.session.add(c)
+        db.session.commit()
+        db.session.add(Timeline(customer_id=c.id, entry_type='lead', content='Customer profile created', created_by=session['user_id']))
+        db.session.commit()
+        return redirect(url_for('customer_view', customer_id=c.id))
+    return render_template('customer_form.html', customer=None, users=users)
 
 
-def parse_call_note(text):
-    low = text.lower()
-    result = {"name": "", "location": "", "budget": "", "requirement": "", "status": "Follow-up", "next_followup": parse_followup(text)}
-    name = re.search(r"(?:customer(?: ka)? naam|name)\s+(?:is|hai|:)??\s*([A-Za-z][A-Za-z ]{1,35}?)(?=\s+(?:hai|address|location|budget|requirement|balcony|site|quotation)|[,.]|$)", text, re.I)
-    if name:
-        result["name"] = name.group(1).strip().title()
-    loc = re.search(r"(?:address|location|city)\s+(?:is|hai|:)??\s*([A-Za-z][A-Za-z ]{1,45}?)(?=\s+(?:hai|budget|requirement|balcony|site|quotation)|[,.]|$)", text, re.I)
-    if loc:
-        result["location"] = loc.group(1).strip().title()
-    budget = re.search(r"(?:budget|amount)\s*(?:is|hai|:)??\s*(?:rs\.?|₹)?\s*([\d,]+(?:\s*(?:thousand|hazar|lakh))?)", low, re.I)
-    if budget:
-        result["budget"] = "₹" + budget.group(1).strip().rstrip(",.")
-    size = re.search(r"\b(\d+(?:\.\d+)?)\s*[xX×]\s*(\d+(?:\.\d+)?)\s*(?:ft|feet|foot)?\b", text)
-    req_words = []
-    if size:
-        req_words.append(f"{size.group(1)} x {size.group(2)} ft")
-    for word in ["balcony", "window", "staircase", "terrace", "invisible grill", "mosquito net"]:
-        if word in low:
-            req_words.append(word.title())
-    result["requirement"] = " - ".join(dict.fromkeys(req_words))
-    if "site visit" in low or "measurement" in low:
-        result["status"] = "Site Visit"
-    elif "quotation sent" in low or "quotation bhej" in low:
-        result["status"] = "Quotation Sent"
-    elif "quotation" in low:
-        result["status"] = "Quotation Pending"
-    elif "confirm" in low or "order" in low:
-        result["status"] = "Order Confirmed"
-    elif "not interested" in low:
-        result["status"] = "Lost"
-    return result
+@app.route('/customers/<int:customer_id>')
+@login_required
+def customer_view(customer_id):
+    c = Customer.query.get_or_404(customer_id)
+    timeline = Timeline.query.filter_by(customer_id=c.id).order_by(Timeline.created_at.desc()).all()
+    followups = FollowUp.query.filter_by(customer_id=c.id).order_by(FollowUp.due_at.desc()).all()
+    quotations = Quotation.query.filter_by(customer_id=c.id).order_by(Quotation.created_at.desc()).all()
+    return render_template('customer.html', c=c, timeline=timeline, followups=followups, quotations=quotations)
 
 
-def clean_chat_line(line):
-    line = line.strip()
-    # WhatsApp exports often start with date/time and sender.
-    line = re.sub(r"^\[?\d{1,2}[/-]\d{1,2}[/-]\d{2,4},?\s+\d{1,2}:\d{2}(?:\s*[ap]m)?\]?\s*[-–]?\s*", "", line, flags=re.I)
-    line = re.sub(r"^(customer|client|lead|buyer|me|you|आप|ग्राहक)\s*:\s*", "", line, flags=re.I)
-    return line.strip()
+@app.route('/customers/<int:customer_id>/edit', methods=['GET', 'POST'])
+@login_required
+def customer_edit(customer_id):
+    c = Customer.query.get_or_404(customer_id)
+    users = User.query.filter_by(active=True).all()
+    if request.method == 'POST':
+        for f in ['name', 'location', 'requirement', 'balcony_size', 'budget', 'source', 'status']:
+            setattr(c, f, request.form.get(f, ''))
+        c.assigned_to = request.form.get('assigned_to') or None
+        db.session.commit()
+        db.session.add(Timeline(customer_id=c.id, entry_type='update', content='Customer details updated', created_by=session['user_id']))
+        db.session.commit()
+        return redirect(url_for('customer_view', customer_id=c.id))
+    return render_template('customer_form.html', customer=c, users=users)
 
 
-def extract_customer_messages(chat_text):
-    raw_lines = [x.strip() for x in chat_text.replace("\r", "").split("\n") if x.strip()]
-    messages = []
-    for line in raw_lines:
-        cleaned = clean_chat_line(line)
-        # Ignore obvious outgoing lines where exported sender is business/self.
-        if re.match(r"^(m-grill|mehta engineers|parvesh|admin|sales team)\s*:", cleaned, re.I):
-            continue
-        # Remove an arbitrary sender prefix from exports: "Rahul: text".
-        if ": " in cleaned and len(cleaned.split(": ", 1)[0]) <= 40:
-            sender, body = cleaned.split(": ", 1)
-            if body.strip():
-                cleaned = body.strip()
-        if cleaned:
-            messages.append(cleaned)
-    return messages
+@app.route('/customers/<int:customer_id>/timeline', methods=['POST'])
+@login_required
+def timeline_add(customer_id):
+    content = request.form.get('content', '').strip()
+    entry_type = request.form.get('entry_type', 'note')
+    if content:
+        db.session.add(Timeline(customer_id=customer_id, entry_type=entry_type, content=content, created_by=session['user_id']))
+        db.session.commit()
+    return redirect(url_for('customer_view', customer_id=customer_id))
 
 
-def analyse_whatsapp_chat(chat_text):
-    messages = extract_customer_messages(chat_text)
-    combined = " ".join(messages)
-    parsed = parse_call_note(combined)
-    low = combined.lower()
+@app.route('/customers/<int:customer_id>/followup', methods=['POST'])
+@login_required
+def followup_add(customer_id):
+    raw = request.form.get('due_at')
+    try:
+        due_at = datetime.fromisoformat(raw) if raw else datetime.now()
+    except ValueError:
+        flash('Please select a valid follow-up date and time', 'danger')
+        return redirect(url_for('customer_view', customer_id=customer_id))
 
-    # Better location extraction for natural chat such as "location Mohali".
-    if not parsed["location"]:
-        loc = re.search(r"(?:location|address|site|city|jagah)\s*(?:is|hai|:|-)?\s*([A-Za-z][A-Za-z ]{2,40}?)(?=\s+(?:hai|mein|me|budget|size|balcony|window|rate|price)|[,.]|$)", combined, re.I)
-        if loc:
-            parsed["location"] = loc.group(1).strip().title()
+    f = FollowUp(
+        customer_id=customer_id,
+        due_at=due_at,
+        note=request.form.get('note', '').strip(),
+        reminder_type=request.form.get('reminder_type', 'Call Reminder'),
+        reminder_before_minutes=int(request.form.get('reminder_before_minutes') or 0),
+    )
+    db.session.add(f)
+    c = db.session.get(Customer, customer_id)
+    c.next_followup = due_at
+    timeline_text = (
+        f'{f.reminder_type} set for {due_at.strftime("%d-%m-%Y %I:%M %p")} '
+        f'(WhatsApp reminder {f.reminder_before_minutes} minute(s) before)'
+    )
+    db.session.add(Timeline(customer_id=customer_id, entry_type='followup', content=timeline_text, created_by=session['user_id']))
+    db.session.commit()
+    flash('Follow-up date, time and call reminder saved', 'success')
+    return redirect(url_for('customer_view', customer_id=customer_id))
 
-    intent = "general"
-    if any(x in low for x in ["price", "rate", "cost", "quotation", "kitna", "charges"]):
-        intent = "price"
-        parsed["status"] = "Quotation Pending"
-    elif any(x in low for x in ["visit", "measurement", "site dekh", "kab aa"]):
-        intent = "visit"
-        parsed["status"] = "Site Visit"
-    elif any(x in low for x in ["interested", "confirm", "final", "book", "order"]):
-        intent = "interested"
-        parsed["status"] = "Negotiation"
-    elif any(x in low for x in ["not interested", "cancel", "nahi chahiye"]):
-        intent = "decline"
-        parsed["status"] = "Lost"
-    elif any(x in low for x in ["photo", "image", "design"]):
-        intent = "photo"
 
-    latest = messages[-1] if messages else combined.strip()
-    name = parsed["name"]
-    location = parsed["location"]
-    requirement = parsed["requirement"] or "Invisible Grill"
-    suggestions = []
+@app.route('/followups/<int:followup_id>/done')
+@login_required
+def followup_done(followup_id):
+    f = FollowUp.query.get_or_404(followup_id)
+    f.status = 'done'
+    db.session.commit()
+    return redirect(request.referrer or url_for('dashboard'))
 
-    if intent == "price":
-        if parsed["requirement"] and location:
-            suggestions = [
-                f"Thank you Sir/Ma'am. Aapki {requirement} requirement {location} ke liye note kar li hai. Accurate quotation ke liye balcony/window ki photos aur total measurements share kar dijiye.",
-                f"Namaste. Rate size, wire spacing aur site condition par depend karta hai. Kripya clear photos, location aur approximate width × height bhej dein; hum best quotation share karenge.",
-                "Thank you for your enquiry. Aap convenient time batayein, hum measurement/site visit arrange karke exact rate confirm kar denge."
-            ]
+
+@app.route('/followups/<int:followup_id>/send-reminder', methods=['POST'])
+@login_required
+def followup_send_now(followup_id):
+    f = FollowUp.query.get_or_404(followup_id)
+    result = send_followup_reminder(f)
+    flash(result['message'], 'success' if result['ok'] else 'danger')
+    return redirect(request.referrer or url_for('dashboard'))
+
+
+@app.route('/jobs/send-reminders', methods=['POST'])
+def reminder_job_endpoint():
+    supplied = request.headers.get('X-Cron-Secret', '') or request.args.get('secret', '')
+    if not CRON_SECRET or supplied != CRON_SECRET:
+        return jsonify({'ok': False, 'error': 'Unauthorized'}), 401
+    return jsonify(process_due_reminders())
+
+
+@app.route('/customers/<int:customer_id>/quotation', methods=['POST'])
+@login_required
+def quotation_add(customer_id):
+    qno = f'MG-{datetime.now().strftime("%Y%m%d%H%M%S")}'
+    q = Quotation(
+        customer_id=customer_id,
+        quotation_no=qno,
+        amount=float(request.form.get('amount') or 0),
+        gst_percent=float(request.form.get('gst_percent') or 18),
+        details=request.form.get('details', ''),
+        status='Draft',
+    )
+    db.session.add(q)
+    db.session.add(Timeline(customer_id=customer_id, entry_type='quotation', content=f'Quotation {qno} created', created_by=session['user_id']))
+    db.session.commit()
+    return redirect(url_for('customer_view', customer_id=customer_id))
+
+
+@app.route('/customers/<int:customer_id>/ai-suggest', methods=['POST'])
+@login_required
+def ai_suggest(customer_id):
+    c = Customer.query.get_or_404(customer_id)
+    msg = request.form.get('message', '').strip()
+    return jsonify({'suggestions': generate_suggestions(c, msg)})
+
+
+def generate_suggestions(c, msg):
+    lower = msg.lower()
+    name = c.name if c.name and c.name != 'Unknown' else 'Sir/Madam'
+    if 'price' in lower or 'rate' in lower or 'quotation' in lower:
+        return [
+            f'Thank you {name}. Please share balcony size, location and clear photos so we can provide an accurate quotation.',
+            f'Hello {name}, we can share the best rate after checking balcony dimensions and site condition. Kindly send size and photos.',
+            f'Thank you for your enquiry. Please share your location and approximate balcony size; our team will prepare the quotation.',
+        ]
+    if 'visit' in lower or 'site' in lower:
+        return [
+            f'Thank you {name}. Please share a suitable date, time and site location for the measurement visit.',
+            f'We can arrange a site visit. Kindly confirm your preferred time and complete address.',
+            f'Our team can visit for measurement. Please send location and a convenient appointment time.',
+        ]
+    return [
+        f'Thank you {name} for contacting M-Grill. Please share your balcony requirement, size, location and photos.',
+        f'Hello {name}, we have received your message. Kindly share the site details so our team can assist you better.',
+        f'Thank you for your enquiry. Please tell us the balcony size and city/location for the next step.',
+    ]
+
+
+def send_whatsapp_template(to_number, body_parameters):
+    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
+        return False, 'WhatsApp Cloud API credentials are not configured on Render.'
+    url = f'https://graph.facebook.com/{WHATSAPP_API_VERSION}/{WHATSAPP_PHONE_NUMBER_ID}/messages'
+    payload = {
+        'messaging_product': 'whatsapp',
+        'to': to_number,
+        'type': 'template',
+        'template': {
+            'name': WHATSAPP_REMINDER_TEMPLATE,
+            'language': {'code': WHATSAPP_TEMPLATE_LANGUAGE},
+            'components': [
+                {
+                    'type': 'body',
+                    'parameters': [{'type': 'text', 'text': str(value)} for value in body_parameters],
+                }
+            ],
+        },
+    }
+    try:
+        response = requests.post(
+            url,
+            json=payload,
+            headers={'Authorization': f'Bearer {WHATSAPP_TOKEN}', 'Content-Type': 'application/json'},
+            timeout=20,
+        )
+        if response.ok:
+            return True, 'sent'
+        return False, f'Meta API {response.status_code}: {response.text[:500]}'
+    except requests.RequestException as exc:
+        return False, f'Network error: {exc}'
+
+
+def send_followup_reminder(followup):
+    customer = db.session.get(Customer, followup.customer_id)
+    if not customer:
+        return {'ok': False, 'message': 'Customer not found'}
+    if not REMINDER_RECIPIENTS:
+        return {'ok': False, 'message': 'No reminder recipients configured'}
+
+    params = [
+        followup.reminder_type or 'Call Reminder',
+        customer.name,
+        customer.phone,
+        followup.due_at.strftime('%d-%m-%Y'),
+        followup.due_at.strftime('%I:%M %p'),
+        followup.note or 'Please contact the customer and update CRM.',
+    ]
+    errors = []
+    sent_count = 0
+    for number in REMINDER_RECIPIENTS:
+        ok, detail = send_whatsapp_template(number, params)
+        if ok:
+            sent_count += 1
         else:
-            suggestions = [
-                "Thank you for contacting M-Grill. Exact quotation ke liye apni location, balcony/window size aur clear photos share kar dijiye.",
-                "Namaste Sir/Ma'am. Invisible Grill ka rate measurement aur site condition ke hisaab se hota hai. Kripya width × height aur location bhej dein.",
-                "Aap apni site ki photos aur approximate measurements WhatsApp par share kar dein; hum aapko suitable specification aur best price suggest karenge."
-            ]
-    elif intent == "visit":
-        suggestions = [
-            "Ji bilkul. Site visit/measurement ke liye apna complete address aur convenient date-time share kar dijiye.",
-            "Thank you. Hamari team measurement ke liye visit kar sakti hai. Kripya location pin aur preferred timing bhej dein.",
-            "Site visit arrange kar dete hain. Contact person ka naam, address aur available time confirm kar dijiye."
-        ]
-    elif intent == "interested":
-        suggestions = [
-            "Thank you Sir/Ma'am. Aapki requirement priority par note kar li hai. Installation proceed karne ke liye final measurement aur schedule confirm kar lete hain.",
-            "Bahut dhanyavaad. Kripya site address aur suitable installation date share kar dein; hum next process coordinate karenge.",
-            "Order confirmation ke liye thanks. Main quotation/specification ek baar confirm karke installation plan share karta hoon."
-        ]
-    elif intent == "decline":
-        suggestions = [
-            "Thank you for the update. Future mein Invisible Grill ya Mosquito Net ki requirement ho to humein zaroor contact karein.",
-            "No problem Sir/Ma'am, update share karne ke liye dhanyavaad. Hum aapki enquiry close kar rahe hain.",
-            "Thank you. Aage kisi bhi safety grill requirement mein hum aapki assistance ke liye available hain."
-        ]
-    else:
-        suggestions = [
-            "Thank you for your message. Kripya apni exact requirement, location, approximate size aur site photos share kar dijiye, hum aapko proper solution suggest karenge.",
-            "Namaste Sir/Ma'am. Aapki enquiry receive ho gayi hai. Thodi aur details share kar dein, taaki hum accurate quotation aur next action bata saken.",
-            "Thank you for contacting M-Grill. Kya aap balcony/window ki clear photos aur location share kar sakte hain?"
-        ]
+            errors.append(f'{number}: {detail}')
 
+    if sent_count == len(REMINDER_RECIPIENTS):
+        followup.reminder_sent_at = datetime.utcnow()
+        followup.reminder_status = 'sent'
+        followup.reminder_error = ''
+        db.session.add(Timeline(
+            customer_id=customer.id,
+            entry_type='reminder',
+            content=f'WhatsApp {followup.reminder_type} sent to {", ".join(REMINDER_RECIPIENTS)}',
+            created_by=None,
+        ))
+        db.session.commit()
+        return {'ok': True, 'message': 'WhatsApp call reminder sent to both configured numbers'}
+
+    followup.reminder_status = 'failed' if sent_count == 0 else 'partial'
+    followup.reminder_error = ' | '.join(errors)
+    db.session.commit()
     return {
-        "messages": messages,
-        "latest": latest,
-        "parsed": parsed,
-        "intent": intent,
-        "suggestions": suggestions,
+        'ok': False,
+        'message': f'Reminder sent to {sent_count}/{len(REMINDER_RECIPIENTS)} numbers. ' + (' | '.join(errors) if errors else ''),
     }
 
 
-@app.route("/")
-def index():
-    con = db()
-    q = request.args.get("q", "").strip()
-    status = request.args.get("status", "").strip()
-    sql = "SELECT * FROM customers WHERE 1=1"
-    params = []
-    if q:
-        sql += " AND (name LIKE ? OR phone LIKE ? OR requirement LIKE ? OR notes LIKE ? OR location LIKE ?)"
-        like = f"%{q}%"
-        params += [like] * 5
-    if status:
-        sql += " AND status=?"
-        params.append(status)
-    sql += " ORDER BY CASE WHEN next_followup IS NULL OR next_followup='' THEN 1 ELSE 0 END, next_followup, id DESC"
-    customers = con.execute(sql, params).fetchall()
-    today = datetime.now().date().isoformat()
-    due = con.execute("SELECT COUNT(*) c FROM customers WHERE next_followup!='' AND date(next_followup)<=date(?) AND status NOT IN ('Closed','Lost')", (today,)).fetchone()["c"]
-    total = con.execute("SELECT COUNT(*) c FROM customers").fetchone()["c"]
-    hot = con.execute("SELECT COUNT(*) c FROM customers WHERE status IN ('Quotation Sent','Site Visit','Negotiation')").fetchone()["c"]
-    con.close()
-    return render_template("index.html", customers=customers, due=due, total=total, hot=hot, q=q, selected_status=status, today=today, statuses=STATUSES)
+def process_due_reminders():
+    now = datetime.now()
+    candidates = FollowUp.query.filter(
+        FollowUp.status == 'pending',
+        FollowUp.reminder_sent_at.is_(None),
+    ).order_by(FollowUp.due_at.asc()).all()
+    due_items = [f for f in candidates if f.reminder_at <= now]
+    results = []
+    for followup in due_items:
+        result = send_followup_reminder(followup)
+        results.append({'followup_id': followup.id, **result})
+    return {'ok': True, 'processed': len(results), 'results': results}
 
 
-@app.route("/customer/new", methods=["GET", "POST"])
-def new_customer():
-    if request.method == "POST":
-        now = datetime.now().isoformat(timespec="seconds")
-        con = db()
-        insert_sql = """INSERT INTO customers(name,phone,platform,status,requirement,location,budget,last_contact,next_followup,notes,created_at,updated_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"""
-        values = (request.form["name"].strip(), request.form.get("phone", "").strip(), request.form.get("platform", "WhatsApp"),
-                  request.form.get("status", "New Lead"), request.form.get("requirement", "").strip(), request.form.get("location", "").strip(),
-                  request.form.get("budget", "").strip(), request.form.get("last_contact", ""), request.form.get("next_followup", ""),
-                  request.form.get("notes", "").strip(), now, now)
-        if IS_POSTGRES:
-            cid = con.execute(insert_sql + " RETURNING id", values).fetchone()["id"]
+@app.route('/export/customers.csv')
+@login_required
+def export_customers():
+    out = StringIO()
+    writer = csv.writer(out)
+    writer.writerow(['Name', 'Phone', 'Location', 'Requirement', 'Size', 'Budget', 'Source', 'Status', 'Next Follow-up'])
+    for c in Customer.query.order_by(Customer.created_at.desc()).all():
+        writer.writerow([c.name, c.phone, c.location, c.requirement, c.balcony_size, c.budget, c.source, c.status, c.next_followup or ''])
+    data = BytesIO(out.getvalue().encode('utf-8-sig'))
+    return send_file(data, mimetype='text/csv', as_attachment=True, download_name='mgrill_customers.csv')
+
+
+@app.route('/users', methods=['GET', 'POST'])
+@login_required
+def users():
+    current = db.session.get(User, session['user_id'])
+    if current.role != 'admin':
+        flash('Admin access required', 'danger')
+        return redirect(url_for('dashboard'))
+    if request.method == 'POST':
+        if User.query.count() >= 4:
+            flash('V1 supports maximum 4 users', 'warning')
         else:
-            cid = con.execute(insert_sql, values).lastrowid
-        con.execute("INSERT INTO timeline(customer_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)", (cid, "lead", "Lead created", "Customer added to CRM", now))
-        con.commit(); con.close()
-        return redirect(url_for("customer", cid=cid))
-    return render_template("customer_form.html", customer=None, statuses=STATUSES)
+            u = User(
+                username=request.form['username'].strip(),
+                password_hash=generate_password_hash(request.form['password']),
+                role=request.form.get('role', 'sales'),
+            )
+            db.session.add(u)
+            db.session.commit()
+            flash('User created', 'success')
+    return render_template('users.html', users=User.query.order_by(User.id).all())
 
 
-@app.route("/customer/<int:cid>")
-def customer(cid):
-    con = db()
-    c = con.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
-    events = con.execute("SELECT * FROM timeline WHERE customer_id=? ORDER BY id DESC", (cid,)).fetchall()
-    con.close()
-    if not c:
-        return redirect(url_for("index"))
-    return render_template("customer.html", customer=c, events=events, statuses=STATUSES)
+def bootstrap():
+    db.create_all()
+    if not User.query.filter_by(username=DEFAULT_ADMIN_USER).first():
+        db.session.add(User(username=DEFAULT_ADMIN_USER, password_hash=generate_password_hash(DEFAULT_ADMIN_PASSWORD), role='admin'))
+        db.session.commit()
 
 
-@app.route("/customer/<int:cid>/edit", methods=["GET", "POST"])
-def edit_customer(cid):
-    con = db(); c = con.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
-    if request.method == "POST":
-        con.execute("""UPDATE customers SET name=?,phone=?,platform=?,status=?,requirement=?,location=?,budget=?,last_contact=?,next_followup=?,notes=?,updated_at=? WHERE id=?""",
-                    (request.form["name"].strip(), request.form.get("phone", "").strip(), request.form.get("platform", "WhatsApp"), request.form.get("status", "New Lead"),
-                     request.form.get("requirement", "").strip(), request.form.get("location", "").strip(), request.form.get("budget", "").strip(), request.form.get("last_contact", ""),
-                     request.form.get("next_followup", ""), request.form.get("notes", "").strip(), datetime.now().isoformat(timespec="seconds"), cid))
-        con.commit(); con.close(); return redirect(url_for("customer", cid=cid))
-    con.close(); return render_template("customer_form.html", customer=c, statuses=STATUSES)
+with app.app_context():
+    bootstrap()
 
 
-@app.route("/customer/<int:cid>/import-chat", methods=["POST"])
-def import_chat(cid):
-    chat_text = request.form.get("chat_text", "").strip()
-    if not chat_text:
-        flash("WhatsApp chat blank hai. Customer ka message paste karein.")
-        return redirect(url_for("customer", cid=cid))
-
-    analysis = analyse_whatsapp_chat(chat_text)
-    parsed = analysis["parsed"]
-    con = db()
-    c = con.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
-    if not c:
-        con.close()
-        return redirect(url_for("index"))
-
-    name = parsed["name"] or c["name"]
-    location = parsed["location"] or c["location"]
-    budget = parsed["budget"] or c["budget"]
-    requirement = parsed["requirement"] or c["requirement"]
-    status = parsed["status"] or c["status"]
-    next_followup = parsed["next_followup"] or c["next_followup"]
-    now = datetime.now().isoformat(timespec="seconds")
-
-    con.execute(
-        "UPDATE customers SET name=?,location=?,budget=?,requirement=?,status=?,next_followup=?,last_contact=?,updated_at=? WHERE id=?",
-        (name, location, budget, requirement, status, next_followup, datetime.now().date().isoformat(), now, cid),
-    )
-    con.execute(
-        "INSERT INTO timeline(customer_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
-        (cid, "whatsapp", "WhatsApp chat imported", chat_text, now),
-    )
-    con.commit()
-    con.close()
-
-    return render_template(
-        "ai_result.html",
-        customer={**dict(c), "name": name, "location": location, "budget": budget, "requirement": requirement, "status": status, "next_followup": next_followup},
-        analysis=analysis,
-    )
-
-
-@app.route("/customer/<int:cid>/save-reply", methods=["POST"])
-def save_reply(cid):
-    reply = request.form.get("reply", "").strip()
-    if reply:
-        now = datetime.now().isoformat(timespec="seconds")
-        con = db()
-        con.execute(
-            "INSERT INTO timeline(customer_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
-            (cid, "reply", "AI reply prepared", reply, now),
-        )
-        con.commit()
-        con.close()
-    return redirect(url_for("whatsapp", cid=cid, message=reply))
-
-
-@app.route("/customer/<int:cid>/call-note", methods=["POST"])
-def call_note(cid):
-    transcript = request.form.get("transcript", "").strip()
-    if not transcript:
-        flash("Call note blank hai.")
-        return redirect(url_for("customer", cid=cid))
-    parsed = parse_call_note(transcript)
-    con = db(); c = con.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone()
-    name = parsed["name"] or c["name"]
-    location = parsed["location"] or c["location"]
-    budget = parsed["budget"] or c["budget"]
-    requirement = parsed["requirement"] or c["requirement"]
-    status = request.form.get("status") or parsed["status"] or c["status"]
-    next_followup = request.form.get("next_followup") or parsed["next_followup"] or c["next_followup"]
-    now = datetime.now().isoformat(timespec="seconds")
-    con.execute("UPDATE customers SET name=?,location=?,budget=?,requirement=?,status=?,next_followup=?,last_contact=?,updated_at=? WHERE id=?",
-                (name, location, budget, requirement, status, next_followup, datetime.now().date().isoformat(), now, cid))
-    con.execute("INSERT INTO timeline(customer_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
-                (cid, "call", "Call discussion", transcript, now))
-    con.commit(); con.close()
-    flash("Call note save ho gaya aur CRM fields update ho gayi.")
-    return redirect(url_for("customer", cid=cid))
-
-
-@app.route("/customer/<int:cid>/timeline", methods=["POST"])
-def add_timeline(cid):
-    details = request.form.get("details", "").strip()
-    if details:
-        now = datetime.now().isoformat(timespec="seconds")
-        con = db()
-        con.execute("INSERT INTO timeline(customer_id,event_type,title,details,created_at) VALUES(?,?,?,?,?)",
-                    (cid, request.form.get("event_type", "note"), request.form.get("title", "Customer update"), details, now))
-        con.execute("UPDATE customers SET last_contact=?,updated_at=? WHERE id=?", (datetime.now().date().isoformat(), now, cid))
-        con.commit(); con.close()
-    return redirect(url_for("customer", cid=cid))
-
-
-@app.route("/customer/<int:cid>/whatsapp")
-def whatsapp(cid):
-    con = db(); c = con.execute("SELECT * FROM customers WHERE id=?", (cid,)).fetchone(); con.close()
-    phone = "".join(ch for ch in (c["phone"] or "") if ch.isdigit())
-    if len(phone) == 10:
-        phone = "91" + phone
-    message = request.args.get("message", "") or f"Namaste {c['name']}, aapki {c['requirement'] or 'enquiry'} ke regarding follow-up kar raha hoon. Kripya update share karein. Dhanyavaad."
-    return redirect(f"https://wa.me/{phone}?text={quote(message)}")
-
-
-
-@app.route("/followups")
-def followups():
-    con = db()
-    today = datetime.now().date().isoformat()
-    rows = con.execute("""SELECT * FROM customers WHERE next_followup!='' AND status NOT IN ('Closed','Lost')
-                        ORDER BY date(next_followup), name""").fetchall()
-    con.close()
-    return render_template("followups.html", customers=rows, today=today, settings=get_settings())
-
-
-@app.route("/settings", methods=["GET", "POST"])
-def settings_page():
-    if request.method == "POST":
-        con = db()
-        for key in ["business_name", "reminder_number_1", "reminder_number_2", "daily_summary_time"]:
-            con.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                        (key, request.form.get(key, "").strip()))
-        con.commit(); con.close()
-        flash("Settings save ho gayi.")
-        return redirect(url_for("settings_page"))
-    return render_template("settings.html", settings=get_settings())
-
-
-@app.route("/reminder-preview")
-def reminder_preview():
-    con = db()
-    today = datetime.now().date().isoformat()
-    rows = con.execute("SELECT * FROM customers WHERE next_followup!='' AND date(next_followup)<=date(?) AND status NOT IN ('Closed','Lost') ORDER BY next_followup", (today,)).fetchall()
-    con.close()
-    lines = ["🔔 Today's Follow-up List"]
-    for i, c in enumerate(rows, 1):
-        lines.append(f"{i}. {c['name']} | {c['phone'] or '-'} | {c['status']} | {c['next_followup']}")
-    if not rows:
-        lines.append("Aaj koi due follow-up nahi hai.")
-    return Response("\n".join(lines), mimetype="text/plain; charset=utf-8")
-
-@app.route("/export")
-def export_csv():
-    con = db(); rows = con.execute("SELECT * FROM customers ORDER BY id").fetchall(); con.close()
-    output = io.StringIO(); writer = csv.writer(output)
-    headers = list(rows[0].keys()) if rows else ["id", "name", "phone", "platform", "status", "requirement", "location", "budget", "next_followup"]
-    writer.writerow(headers)
-    for row in rows:
-        writer.writerow([row[h] for h in headers])
-    return Response("\ufeff" + output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=crm_customers.csv"})
-
-
-init_db()
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
-    if os.environ.get("OPEN_BROWSER", "0") == "1":
-        Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
-    app.run(host="0.0.0.0", port=port, debug=False)
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=int(os.getenv('PORT', '5000')), debug=False)
