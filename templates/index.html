@@ -1,0 +1,7 @@
+{% extends 'base.html' %}{% block content %}
+<section class="hero"><div><h1>Lead Dashboard</h1><p>WhatsApp lead ko add karein, call update bolkar save karein aur follow-up track karein.</p></div></section>
+<div class="stats"><div class="stat"><b>{{total}}</b><span>Total Leads</span></div><div class="stat danger"><b>{{due}}</b><span>Due Follow-ups</span></div><div class="stat"><b>{{hot}}</b><span>Active Opportunities</span></div></div>
+<section class="card"><form class="filters"><input name="q" value="{{q}}" placeholder="Name, mobile, location, requirement"><select name="status"><option value="">All Status</option>{% for s in statuses %}<option {% if selected_status==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select><button>Search</button></form></section>
+<section class="card tablewrap"><table><thead><tr><th>Customer</th><th>Requirement</th><th>Status</th><th>Follow-up</th><th>Action</th></tr></thead><tbody>
+{% for c in customers %}<tr class="{% if c.next_followup and c.next_followup <= today and c.status not in ['Closed','Lost'] %}overdue{% endif %}"><td><a href="{{url_for('customer',cid=c.id)}}"><b>{{c.name}}</b></a><small>{{c.phone}} · {{c.location or c.platform}}</small></td><td>{{c.requirement or '-'}}</td><td><span class="pill">{{c.status}}</span></td><td>{{c.next_followup or '-'}}</td><td><a class="btn small" href="{{url_for('customer',cid=c.id)}}">Open</a></td></tr>{% else %}<tr><td colspan="5">Abhi koi lead nahi hai. “Add Lead” dabayein.</td></tr>{% endfor %}</tbody></table></section>
+{% endblock %}

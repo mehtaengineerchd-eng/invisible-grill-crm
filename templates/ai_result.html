@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% block content %}
+<section class="hero"><div><h1>AI Chat Analysis</h1><p>{{customer.name}} ki chat CRM timeline mein save ho gayi hai.</p></div><a class="btn secondary" href="{{url_for('customer',cid=customer.id)}}">Back to Customer</a></section>
+<div class="two">
+<section class="card"><h3>CRM Auto Update</h3><div class="detailgrid"><p><b>Status</b><span>{{customer.status}}</span></p><p><b>Location</b><span>{{customer.location or '-'}}</span></p><p><b>Requirement</b><span>{{customer.requirement or '-'}}</span></p><p><b>Budget</b><span>{{customer.budget or '-'}}</span></p><p><b>Follow-up</b><span>{{customer.next_followup or '-'}}</span></p><p><b>Detected Intent</b><span>{{analysis.intent|title}}</span></p></div><h4>Latest customer message</h4><blockquote>{{analysis.latest}}</blockquote></section>
+<section class="card"><h3>AI Reply Suggestions</h3><p class="hint">Reply ko edit karke “WhatsApp par Open” dabayein.</p>
+{% for suggestion in analysis.suggestions %}
+<form method="post" action="{{url_for('save_reply',cid=customer.id)}}" class="replybox"><label>Option {{loop.index}}</label><textarea name="reply">{{suggestion}}</textarea><button class="btn whatsapp">WhatsApp par Open</button></form>
+{% endfor %}
+</section></div>
+<section class="card"><h3>Imported Chat</h3><pre class="chatpreview">{{'\n'.join(analysis.messages)}}</pre></section>
+{% endblock %}

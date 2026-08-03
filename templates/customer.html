@@ -1,0 +1,23 @@
+{% extends 'base.html' %}{% block content %}
+<section class="hero"><div><h1>{{customer.name}}</h1><p>{{customer.phone or 'No mobile'}} · {{customer.location or customer.platform}} · <b>{{customer.status}}</b></p></div><div class="actions"><a class="btn whatsapp" href="{{url_for('whatsapp',cid=customer.id)}}" target="_blank">Open WhatsApp</a><a class="btn secondary" href="{{url_for('edit_customer',cid=customer.id)}}">Edit</a></div></section>
+<div class="two"><section class="card"><h3>Customer Details</h3><div class="detailgrid"><p><b>Requirement</b><span>{{customer.requirement or '-'}}</span></p><p><b>Budget</b><span>{{customer.budget or '-'}}</span></p><p><b>Next Follow-up</b><span>{{customer.next_followup or '-'}}</span></p><p><b>Lead Source</b><span>{{customer.platform or '-'}}</span></p></div><p><b>Notes:</b> {{customer.notes or '-'}}</p></section>
+<section class="card miccard"><h3>🎤 Call ke baad bolkar update karein</h3><p class="hint">Example: “Customer ka naam Amit hai, location Mohali, balcony 10 x 8 ft, budget 35000, Friday ko site visit.”</p>
+<form method="post" action="{{url_for('call_note',cid=customer.id)}}"><textarea id="transcript" name="transcript" required placeholder="Mic dabakar boliye ya yahan type karein..."></textarea><div class="row"><button type="button" class="btn mic" id="micBtn">🎤 Start Mic</button><select name="status"><option value="">AI status choose kare</option>{% for s in statuses %}<option>{{s}}</option>{% endfor %}</select><input type="date" name="next_followup"></div><button class="btn full">Save Call Update</button><small id="micStatus"></small></form></section></div>
+<section class="card importcard"><h3>💬 WhatsApp Chat Paste / Import</h3><p class="hint">WhatsApp Business mein customer ka message long-press karke Copy karein, phir yahan paste karein. Multiple messages bhi paste ho sakte hain.</p><form method="post" action="{{url_for('import_chat',cid=customer.id)}}"><textarea name="chat_text" required placeholder="Example:
+Customer: Invisible Grill ka rate kya hai?
+Customer: Balcony 12 x 8 ft hai
+Customer: Location Mohali"></textarea><button class="btn full">Analyse Chat & Suggest Reply</button></form></section>
+<section class="card"><h3>Add Manual Update</h3><form method="post" action="{{url_for('add_timeline',cid=customer.id)}}" class="inlineform"><select name="event_type"><option value="message">WhatsApp Message</option><option value="note">General Note</option><option value="visit">Site Visit</option><option value="quotation">Quotation</option></select><input name="title" value="Customer update"><textarea name="details" required placeholder="Customer ne kya kaha / humne kya action liya"></textarea><button>Save</button></form></section>
+<section class="card"><h3>Complete Timeline</h3><div class="timeline">{% for e in events %}<article><span class="dot"></span><div><small>{{e.created_at.replace('T',' ')}} · {{e.event_type}}</small><h4>{{e.title}}</h4><p>{{e.details}}</p></div></article>{% else %}<p>No history yet.</p>{% endfor %}</div></section>
+{% endblock %}{% block scripts %}<script>
+const btn=document.getElementById('micBtn'), out=document.getElementById('transcript'), status=document.getElementById('micStatus');
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+if(!SR){btn.disabled=true;status.textContent='Mic Chrome/Edge browser mein chalega. Aap note type bhi kar sakte hain.';}else{
+ const rec=new SR(); rec.lang='hi-IN'; rec.interimResults=true; rec.continuous=true; let finalText='';
+ btn.onclick=()=>{finalText=out.value ? out.value+' ' : ''; rec.start(); btn.textContent='⏹ Stop Mic'; status.textContent='Sun raha hai...';};
+ rec.onresult=e=>{let interim=''; for(let i=e.resultIndex;i<e.results.length;i++){if(e.results[i].isFinal) finalText+=e.results[i][0].transcript+' '; else interim+=e.results[i][0].transcript;} out.value=finalText+interim;};
+ rec.onerror=e=>{status.textContent='Mic error: '+e.error+'. Browser permission allow karein.';};
+ rec.onend=()=>{btn.textContent='🎤 Start Mic';status.textContent='Recording complete. Save Call Update dabayein.';};
+ btn.ondblclick=()=>rec.stop();
+}
+</script>{% endblock %}
